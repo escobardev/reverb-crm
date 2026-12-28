@@ -256,6 +256,7 @@ dialog::backdrop{background:rgba(2,0,2,.78)}
 pre.code{background:var(--stage2);border:1px solid var(--rule);padding:14px;font:12px/1.55 var(--fm);color:var(--paper);overflow:auto;max-height:280px;white-space:pre}
 ol.steps{padding-left:20px;margin:0}
 ol.steps li{margin-bottom:8px}
+ol.steps code{font:12px var(--fm);color:var(--paper);background:var(--stage2);padding:1px 5px}
 
 #toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,20px);background:var(--paper);color:var(--ink);padding:12px 18px;font-weight:500;z-index:60;opacity:0;pointer-events:none;transition:opacity .3s var(--ease),transform .3s var(--ease);max-width:calc(100vw - 32px)}
 #toast.on{opacity:1;transform:translate(-50%,0)}
@@ -1285,6 +1286,27 @@ async function pushOff() {
   toast('Értesítések kikapcsolva ezen az eszközön.'); paintPush();
 }
 
+/* ---------- közös Google Naptár ---------- */
+const GS_SCRIPT = "/**\n * Reverb CRM → Google Naptár szinkron\n *\n * 1. A FEED sorba másold be a CRM-ből a naptár linket (Beállítások → Google Naptár → Link másolása).\n * 2. Fent válaszd ki a \"beallitas\" függvényt, és nyomd meg a Futtatás gombot.\n *    Első futáskor a Google engedélyt kér a naptáradhoz: engedélyezd.\n * 3. Kész. A script 10 percenként magától frissíti a \"Reverb CRM\" naptárat.\n *\n * A naptárat a CRM-ben kell szerkeszteni: amit itt kézzel átírsz, a következő frissítéskor visszaáll.\n */\nconst FEED = 'IDE_MASOLD_A_LINKET';\nconst NAPTAR_NEV = 'Reverb CRM';\nconst IDOZONA = 'Europe/Budapest';\n\nfunction beallitas() {\n  ScriptApp.getProjectTriggers().forEach(function (t) { ScriptApp.deleteTrigger(t); });\n  ScriptApp.newTrigger('szinkron').timeBased().everyMinutes(10).create();\n  szinkron();\n  Logger.log('Kész. A \"' + NAPTAR_NEV + '\" naptár 10 percenként frissül.');\n}\n\nfunction szinkron() {\n  if (FEED.indexOf('https://') !== 0) throw new Error('Másold be a CRM-ből a naptár linket a FEED sorba.');\n  var valasz = UrlFetchApp.fetch(FEED, { muteHttpExceptions: true });\n  if (valasz.getResponseCode() !== 200) throw new Error('A CRM nem adta ki az eseményeket (' + valasz.getResponseCode() + '): ' + valasz.getContentText().slice(0, 200));\n  var esemenyek = JSON.parse(valasz.getContentText()).events;\n  var naptar = naptar_();\n\n  var tol = new Date(); tol.setDate(tol.getDate() - 61);\n  var ig = new Date(); ig.setDate(ig.getDate() + 401);\n  var meglevo = {};\n  naptar.getEvents(tol, ig).forEach(function (ev) {\n    var id = ev.getTag('crm');\n    if (!id) return;\n    if (meglevo[id]) ev.deleteEvent(); else meglevo[id] = ev;\n  });\n\n  var lattuk = {}, uj = 0, modositott = 0, torolt = 0;\n  esemenyek.forEach(function (e) {\n    lattuk[e.id] = true;\n    var alairas = [e.title, e.start, e.end || '', e.allDay ? 1 : 0, e.location || '', e.description || ''].join('|');\n    var ev = meglevo[e.id];\n    if (ev && ev.getTag('alairas') === alairas) return;\n    if (ev) { ev.deleteEvent(); modositott++; } else { uj++; }\n    var opciok = { location: e.location || '', description: e.description || '' };\n    var kesz = e.allDay\n      ? naptar.createAllDayEvent(e.title, datum_(e.start), opciok)\n      : naptar.createEvent(e.title, datum_(e.start), datum_(e.end), opciok);\n    kesz.setTag('crm', e.id);\n    kesz.setTag('alairas', alairas);\n  });\n  Object.keys(meglevo).forEach(function (id) { if (!lattuk[id]) { meglevo[id].deleteEvent(); torolt++; } });\n  Logger.log('Új: ' + uj + ', módosított: ' + modositott + ', törölt: ' + torolt + ', összesen: ' + esemenyek.length);\n}\n\nfunction naptar_() {\n  var lista = CalendarApp.getCalendarsByName(NAPTAR_NEV);\n  if (lista.length) return lista[0];\n  var n = CalendarApp.createCalendar(NAPTAR_NEV, { timeZone: IDOZONA, summary: 'A Reverb Content CRM-ből frissül. Ne itt szerkeszd, hanem a CRM-ben.' });\n  n.setColor('#0B8043');\n  return n;\n}\n\nfunction datum_(s) {\n  return s.length > 10\n    ? Utilities.parseDate(s.replace('T', ' '), IDOZONA, 'yyyy-MM-dd HH:mm')\n    : Utilities.parseDate(s, IDOZONA, 'yyyy-MM-dd');\n}\n";
+let calLink = '';
+async function paintCal() {
+  const box = $('#calBox'); if (!box) return;
+  if (mode !== 'cloud') { box.innerHTML = '<p class="hint">A naptár összekötéséhez be kell lépni a közös (szinkronizált) CRM-be.</p>'; return; }
+  const { data, error } = await sb.from('crm_shared').select('value').eq('key', 'naptar_token').maybeSingle();
+  if (error || !data) { box.innerHTML = '<p class="hint">A naptár link még nincs beállítva.</p>'; return; }
+  calLink = conf().url + '/functions/v1/naptar?t=' + data.value;
+  box.innerHTML = `<p style="margin:0 0 14px">A forgatások, a videók határidői és megjelenései, a számlák határideje és a lejáró szerződések 10 percenként átkerülnek egy közös „Reverb CRM” Google Naptárba.</p>
+    <ol class="steps">
+      <li>Nyisd meg a <a href="https://script.google.com/home/projects/create" target="_blank" rel="noopener">script.google.com</a> oldalt azzal a Google-fiókkal, amelyikben a közös naptár legyen, és hozz létre egy új projektet.</li>
+      <li>Töröld ki a benne lévő kódot, és illeszd be a scriptet: <button class="btn sm" onclick="copyTxt(GS_SCRIPT,'Script kimásolva.')">Script másolása</button></li>
+      <li>A <code>IDE_MASOLD_A_LINKET</code> helyére illeszd be a naptár linket: <button class="btn sm" onclick="copyTxt(calLink,'Link kimásolva.')">Link másolása</button></li>
+      <li>Mentsd el, fent válaszd a <b>beallitas</b> függvényt, és nyomd meg a <b>Futtatás</b> gombot. Engedélyezd, amit a Google kér.</li>
+      <li>A Google Naptárban a „Reverb CRM” naptár beállításainál oszd meg a társaddal („Megosztás adott személyekkel”).</li>
+    </ol>
+    <p class="hint" style="margin-top:12px">A link titkos: aki ismeri, látja a naptár eseményeit. Ne küldd el másnak.</p>`;
+}
+function copyTxt(t, msg) { navigator.clipboard.writeText(t).then(() => toast(msg), () => toast('Nem sikerült a másolás. Jelöld ki és másold kézzel.', 1)); }
+
 PAGES.settings = () => {
   const c = conf();
   return {
@@ -1307,14 +1329,15 @@ PAGES.settings = () => {
       </div>
       <div class="stack">
         <section class="panel"><h2>Értesítések</h2><div id="pushBox"></div></section>
+        <section class="panel"><h2>Google Naptár</h2><div id="calBox"></div></section>
         <section class="panel"><h2>Szerződés importálása</h2><p style="margin:0 0 14px">Küldd el a szerződést Claude-nak, és kérd, hogy készítse el belőle az importkódot. A kódot itt illesztheted be.</p><button class="btn" onclick="importContract()">Kód beillesztése</button></section>
         <section class="panel"><h2>Biztonsági mentés</h2><p style="margin:0 0 14px">Az összes adat letöltése egy fájlba, vagy visszatöltése. Helyi módról szinkronizált módra váltáskor is ezzel viszed át az adatokat.</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" onclick="exportJson()">Mentés letöltése</button><label class="btn" style="cursor:pointer">Mentés visszatöltése<input type="file" accept=".json,application/json" hidden onchange="importJson(this.files[0]);this.value=''"></label></div></section>
         <section class="panel"><h2>Kipróbálás</h2><p style="margin:0 0 14px">Mintaadatok, hogy lásd, hogyan működik. Egy kattintással törölhetők, a saját adataidhoz nem nyúl.</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" onclick="loadDemo()">Mintaadatok betöltése</button><button class="btn" onclick="clearDemo()">Mintaadatok törlése</button>${mode === 'local' ? `<button class="btn danger" onclick="wipeLocal()">Minden helyi adat törlése</button>` : ''}</div></section>
-        <section class="panel"><h2>Névjegy</h2><dl class="kv"><dt>Verzió</dt><dd>2.1</dd><dt>Mód</dt><dd>${mode === 'cloud' ? 'Szinkronizált' : 'Helyi'}</dd><dt>Tételek</dt><dd>${KINDS.reduce((s, k) => s + S[k].length, 0)}</dd>${user ? `<dt>Belépve</dt><dd>${e(user.email)}</dd>` : ''}</dl></section>
+        <section class="panel"><h2>Névjegy</h2><dl class="kv"><dt>Verzió</dt><dd>2.2</dd><dt>Mód</dt><dd>${mode === 'cloud' ? 'Szinkronizált' : 'Helyi'}</dd><dt>Tételek</dt><dd>${KINDS.reduce((s, k) => s + S[k].length, 0)}</dd>${user ? `<dt>Belépve</dt><dd>${e(user.email)}</dd>` : ''}</dl></section>
       </div></div>`,
-    after: paintPush
+    after: () => { paintPush(); paintCal(); }
   };
 };
 function saveConf() {
