@@ -664,11 +664,8 @@ function showLogin() {
     subscribe(); startApp();
   };
 }
-async function resetPw() {
-  const em = $('#lgf').email.value.trim();
-  if (!em) { $('#lgerr').textContent = 'Írd be az e-mail címed, aztán kattints újra.'; return; }
-  const { error } = await sb.auth.resetPasswordForEmail(em, { redirectTo: location.origin + location.pathname });
-  $('#lgerr').textContent = error ? error.message : 'Elküldtük a jelszó-visszaállító levelet.';
+function resetPw() {
+  $('#lgerr').textContent = 'Jelszót e-mailben nem küldünk. Szólj a csapattársadnak: a Supabase felületén új jelszót tud adni neked.';
 }
 async function logout() { if (sb) await sb.auth.signOut(); }
 function startApp() {
@@ -676,6 +673,7 @@ function startApp() {
   window.addEventListener('hashchange', route);
   route();
   if (needPw && mode === 'cloud') setPw();
+  if (mode === 'cloud') swReg();
 }
 function setPw() {
   const f = $('#fm');
@@ -1216,6 +1214,77 @@ insert into storage.buckets (id, name, public) values ('${BUCKET}', '${BUCKET}',
 drop policy if exists "csapat fajlok" on storage.objects;
 create policy "csapat fajlok" on storage.objects for all to authenticated
   using (bucket_id = '${BUCKET}') with check (bucket_id = '${BUCKET}');`;
+/* ---------- telefonos értesítések ---------- */
+const PUSH_TYPES = [['reggel', 'Reggeli összefoglaló 8-kor'], ['esemeny', 'Forgatás és meeting előtt egy órával'], ['kesik', 'Csúszó határidő'], ['feladat', 'Videót osztottak rám'], ['jovahagyas', 'Videó került jóváhagyásra'], ['szamla', 'Lejárt, ki nem fizetett számla'], ['havidij', 'Hónap eleji havidíj-emlékeztető']];
+const FN_URL = () => conf().url + '/functions/v1/notify';
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+async function swReg() { if (!('serviceWorker' in navigator)) return null; try { return await navigator.serviceWorker.register('sw.js'); } catch (x) { return null; } }
+function b64u(str) { const p = '='.repeat((4 - str.length % 4) % 4); const b = atob((str + p).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from(b, c => c.charCodeAt(0)); }
+async function pushState() {
+  if (!pushSupported()) return { sub: null, row: null };
+  const reg = await navigator.serviceWorker.getRegistration();
+  const sub = reg ? await reg.pushManager.getSubscription() : null;
+  let row = null;
+  if (sub && sb) { const { data } = await sb.from('push_subs').select('*').eq('endpoint', sub.endpoint).maybeSingle(); row = data; }
+  return { sub, row };
+}
+async function paintPush() {
+  const box = $('#pushBox'); if (!box) return;
+  if (mode !== 'cloud') { box.innerHTML = '<p class="hint">Az értesítésekhez be kell lépni a közös (szinkronizált) CRM-be.</p>'; return; }
+  if (isIOS && !isStandalone()) { box.innerHTML = '<p style="margin:0 0 10px;color:var(--paper)">iPhone-on csak a kezdőképernyőre kitett CRM tud értesítést küldeni.</p><ol class="steps"><li>Nyisd meg a CRM-et Safariban.</li><li>Koppints a Megosztás gombra, majd a „Hozzáadás a kezdőképernyőhöz” pontra.</li><li>Indítsd el a CRM-et a kezdőképernyőről, és itt kapcsold be az értesítéseket.</li></ol>'; return; }
+  if (!pushSupported()) { box.innerHTML = '<p class="hint">Ez a böngésző nem tud értesítést fogadni. Próbáld Chrome-ban, Safariban vagy a kezdőképernyőre kitett appban.</p>'; return; }
+  if (Notification.permission === 'denied') { box.innerHTML = '<p class="hint">Az értesítések le vannak tiltva ennél az oldalnál. A böngésző (vagy iPhone-on a Beállítások → Értesítések) menüben engedélyezheted újra.</p>'; return; }
+  box.innerHTML = '<p class="hint">Betöltés…</p>';
+  const { sub, row } = await pushState();
+  if (!sub || !row) {
+    box.innerHTML = `<p style="margin:0 0 14px">Ezen az eszközön nincsenek bekapcsolva az értesítések. Bekapcsolás után akkor is kapsz értesítést, ha a CRM nincs megnyitva.</p><button class="btn pri" onclick="pushOn(this)">Értesítések bekapcsolása</button>`;
+    return;
+  }
+  const types = row.types || [];
+  box.innerHTML = `<p style="margin:0 0 14px"><span class="sig">Bekapcsolva ezen az eszközön.</span></p>
+    <label class="fl" style="margin-bottom:14px"><span>Kinek a feladatairól szóljon?</span><select onchange="pushSave({role:this.value})">${opts([['Mind', 'Mindenről'], ...ROLES.map(r => [r, r + (S.settings.names[r] ? ' · ' + S.settings.names[r] : '')])], row.role || 'Mind')}</select></label>
+    <div class="fl" style="margin-bottom:14px"><span class="l">Miről kérsz értesítést?</span><div class="checks">${PUSH_TYPES.map(([k, l]) => `<label><input type="checkbox" value="${k}"${types.includes(k) ? ' checked' : ''} onchange="pushTypes()">${l}</label>`).join('')}</div></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" onclick="pushTest(this)">Próbaértesítés küldése</button><button class="btn danger" onclick="pushOff()">Kikapcsolás ezen az eszközön</button></div>`;
+}
+async function pushOn(btn) {
+  btn.disabled = true; btn.textContent = 'Bekapcsolás…';
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { toast('Nem engedélyezted az értesítéseket.', 1); return paintPush(); }
+    const reg = await swReg(); if (!reg) throw new Error('A háttérfolyamat nem indult el.');
+    await navigator.serviceWorker.ready;
+    const r = await fetch(FN_URL() + '?key=1'); if (!r.ok) throw new Error('Az értesítési szolgáltatás nem érhető el.');
+    const { publicKey } = await r.json();
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64u(publicKey) });
+    const row = { endpoint: sub.endpoint, sub: sub.toJSON(), user_id: user.id, email: user.email, role: me === 'Mind' ? 'Mind' : me, types: PUSH_TYPES.map(t => t[0]), device: navigator.userAgent.slice(0, 200) };
+    const { error } = await sb.from('push_subs').upsert(row, { onConflict: 'endpoint' });
+    if (error) throw error;
+    toast('Értesítések bekapcsolva.');
+  } catch (x) { toast('Nem sikerült bekapcsolni: ' + (x.message || x), 1); }
+  paintPush();
+}
+async function pushSave(patch) {
+  const { sub } = await pushState(); if (!sub) return paintPush();
+  const { error } = await sb.from('push_subs').update(patch).eq('endpoint', sub.endpoint);
+  toast(error ? 'Nem sikerült menteni: ' + error.message : 'Mentve.', !!error);
+}
+function pushTypes() { pushSave({ types: $$('#pushBox .checks input:checked').map(i => i.value) }); }
+async function pushTest(btn) {
+  btn.disabled = true;
+  const { sub } = await pushState();
+  try { const r = await fetch(FN_URL(), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ test: sub && sub.endpoint }) }); const j = await r.json(); toast(j.ok ? 'Elküldve. Pár másodpercen belül meg kell jelennie.' : 'Nem sikerült: ' + (j.error || r.status), !j.ok); }
+  catch (x) { toast('Nem sikerült: ' + x.message, 1); }
+  btn.disabled = false;
+}
+async function pushOff() {
+  const { sub } = await pushState();
+  if (sub) { await sb.from('push_subs').delete().eq('endpoint', sub.endpoint); await sub.unsubscribe().catch(() => {}); }
+  toast('Értesítések kikapcsolva ezen az eszközön.'); paintPush();
+}
+
 PAGES.settings = () => {
   const c = conf();
   return {
@@ -1237,13 +1306,15 @@ PAGES.settings = () => {
             <pre class="code" id="sql">${e(SQL)}</pre><button class="btn sm" onclick="navigator.clipboard.writeText(SQL).then(()=>toast('SQL kimásolva.'))">SQL másolása</button></details></section>
       </div>
       <div class="stack">
+        <section class="panel"><h2>Értesítések</h2><div id="pushBox"></div></section>
         <section class="panel"><h2>Szerződés importálása</h2><p style="margin:0 0 14px">Küldd el a szerződést Claude-nak, és kérd, hogy készítse el belőle az importkódot. A kódot itt illesztheted be.</p><button class="btn" onclick="importContract()">Kód beillesztése</button></section>
         <section class="panel"><h2>Biztonsági mentés</h2><p style="margin:0 0 14px">Az összes adat letöltése egy fájlba, vagy visszatöltése. Helyi módról szinkronizált módra váltáskor is ezzel viszed át az adatokat.</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" onclick="exportJson()">Mentés letöltése</button><label class="btn" style="cursor:pointer">Mentés visszatöltése<input type="file" accept=".json,application/json" hidden onchange="importJson(this.files[0]);this.value=''"></label></div></section>
         <section class="panel"><h2>Kipróbálás</h2><p style="margin:0 0 14px">Mintaadatok, hogy lásd, hogyan működik. Egy kattintással törölhetők, a saját adataidhoz nem nyúl.</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" onclick="loadDemo()">Mintaadatok betöltése</button><button class="btn" onclick="clearDemo()">Mintaadatok törlése</button>${mode === 'local' ? `<button class="btn danger" onclick="wipeLocal()">Minden helyi adat törlése</button>` : ''}</div></section>
-        <section class="panel"><h2>Névjegy</h2><dl class="kv"><dt>Verzió</dt><dd>2.0</dd><dt>Mód</dt><dd>${mode === 'cloud' ? 'Szinkronizált' : 'Helyi'}</dd><dt>Tételek</dt><dd>${KINDS.reduce((s, k) => s + S[k].length, 0)}</dd>${user ? `<dt>Belépve</dt><dd>${e(user.email)}</dd>` : ''}</dl></section>
-      </div></div>`
+        <section class="panel"><h2>Névjegy</h2><dl class="kv"><dt>Verzió</dt><dd>2.1</dd><dt>Mód</dt><dd>${mode === 'cloud' ? 'Szinkronizált' : 'Helyi'}</dd><dt>Tételek</dt><dd>${KINDS.reduce((s, k) => s + S[k].length, 0)}</dd>${user ? `<dt>Belépve</dt><dd>${e(user.email)}</dd>` : ''}</dl></section>
+      </div></div>`,
+    after: paintPush
   };
 };
 function saveConf() {
